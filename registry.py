@@ -18,6 +18,9 @@ CONNECTORS = {
     "contracts_finder": "connectors.tier1_gov_apis:ContractsFinderConnector",
     "grants_gov": "connectors.tier1_gov_apis:GrantsGovConnector",
     "ungm": "connectors.tier2_ungm:UNGMConnector",
+    "egp": "connectors.tier2_egp:EGPConnector",
+    "undp": "connectors.tier3_undp:UNDPConnector",
+    "reliefweb": "connectors.tier1_reliefweb:ReliefWebConnector",
     "html": "connectors.tier3_html_generic:HTMLGenericConnector",
     "playwright": "connectors.tier4_playwright:PlaywrightConnector",
 }
@@ -77,8 +80,12 @@ def is_due(src: SourceConfig, last_success: Optional[str], now: Optional[datetim
 
 
 def get_connector_class(name: str):
+    if name not in CONNECTORS:
+        raise KeyError(f"Unknown connector {name!r}. Use one of: {', '.join(CONNECTORS)}")
     mod, cls = CONNECTORS[name].split(":")
-    return getattr(importlib.import_module(mod), cls)
+    from connectors.postprocess import with_postprocess  # deadlines, Individual/Firm tag, relevance
+
+    return with_postprocess(getattr(importlib.import_module(mod), cls))
 
 
 def select_sources(sources: list[SourceConfig], tier: str = "all", source_id: Optional[str] = None,

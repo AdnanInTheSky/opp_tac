@@ -14,6 +14,13 @@ from core.base_connector import BaseConnector
 from core.models import RawNotice
 from core.normalizer import normalize_date
 
+from connectors.classify import FIRM, bidder_type
+from connectors.postprocess import set_bidder_type
+
+# config: countries ["Bangladesh"], rows 100 (per page), max_pages 5, consulting_only_countries [],
+#         skip_notice_types ["Contract Award"] (awards are not opportunities and have no deadline)
+# Individual / Firm: procurement_method_name "Individual Consultant Selection" = individual;
+# goods / works / non-consulting (GO, CW, NC) and firm selection methods (QCBS, CQS ...) = firm.
 API = "https://search.worldbank.org/api/v2/procnotices"
 NOTICE_URL = "https://projects.worldbank.org/en/projects-operations/procurement-detail/{id}"
 
@@ -26,14 +33,15 @@ class WorldBankConnector(BaseConnector):
         countries = cfg.get("countries", ["Bangladesh"])
         consulting_only_outside = set(cfg.get("consulting_only_countries", []))
         rows = int(cfg.get("rows", 100))
+        max_pages = int(cfg.get("max_pages", 5))
         today = date.today().isoformat()
+        skip_types = set(cfg.get("skip_notice_types", ["Contract Award"]))
         out: dict[str, RawNotice] = {}
         for country in countries:
-            params = {"format": "json", "rows": rows, "os": 0, "srt": "submission_date", "order": "desc",
-                      "countryshortname_exact": country}
-            resp = await self.get(API, params=params)
-            for n in (resp.json().get("procnotices") or []):
+            for n in await self._pages(country, rows, max_pages, today):
                 if country in consulting_only_outside and n.get("procurement_group") != "CS":
+                    continue
+                if n.get("notice_type") in skip_types:  # contract awards are results, not opportunities
                     continue
                 deadline = normalize_date(n.get("submission_deadline_date"))
                 if deadline and deadline < today:
@@ -45,7 +53,7 @@ class WorldBankConnector(BaseConnector):
                 header = " | ".join(x for x in [n.get("notice_type"), n.get("procurement_method_name"),
                                                 f"Project: {n.get('project_name')} ({n.get('project_id')})",
                                                 f"Country: {n.get('project_ctry_name')}"] if x)
-                out[nid] = RawNotice(
+                notice = out[nid] = RawNotice(
                     source_id=self.source.id,
                     org_name=f"World Bank / {n.get('contact_organization') or n.get('project_ctry_name') or ''}".strip(" /"),
                     tender_name=title,
@@ -56,7 +64,27 @@ class WorldBankConnector(BaseConnector):
                     detail=header,
                     html=n.get("notice_text") or None,
                 )
+                set_bidder_type(notice, FIRM if n.get("procurement_group") in ("GO", "CW", "NC") else
+                                bidder_type(title, "", n.get("procurement_method_name") or ""))
         return list(out.values())
+
+    async def _pages(self, country: str, rows: int, max_pages: int, today: str) -> list[dict]:
+        """Newest first, `rows` per page. Stops at the last page, at max_pages, or once a whole page is
+        already past its deadline (older pages would be too).
+        NOTE: the filter must be `project_ctry_name_exact`; `countryshortname_exact` (used before
+        2026-12-11) is silently ignored by the API and returned notices from every country."""
+        notices: list[dict] = []
+        for page in range(max_pages):
+            params = {"format": "json", "rows": rows, "os": page * rows, "srt": "submission_date",
+                      "order": "desc", "project_ctry_name_exact": country}
+            data = (await self.get(API, params=params)).json()
+            batch = data.get("procnotices") or []
+            notices += batch
+            total = int(data.get("total") or 0)
+            open_ = [n for n in batch if (normalize_date(n.get("submission_deadline_date")) or today) >= today]
+            if len(batch) < rows or (page + 1) * rows >= total or not open_:
+                break
+        return notices
 
     async def fetch_detail(self, notice: RawNotice) -> RawNotice:
         # notice_text from the API already contains the full notice; no extra request.

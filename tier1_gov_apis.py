@@ -3,6 +3,10 @@
 * EU TED Search API v3   POST https://api.ted.europa.eu/v3/notices/search
 * UK Contracts Finder    GET  https://www.contractsfinder.service.gov.uk/Published/Notices/OCDS/Search
 * USA Grants.gov         POST https://api.grants.gov/v1/api/search2
+
+Pagination (checked live 2026-12-11): TED `page` (1-based, limit <= 250, stops at totalNoticeCount);
+Contracts Finder follows `links.next`; Grants.gov `startRecordNum` (stops at hitCount).
+Every connector takes `max_pages` in its config.
 """
 from __future__ import annotations
 
@@ -35,14 +39,22 @@ class TEDConnector(BaseConnector):
     async def fetch_list(self) -> list[RawNotice]:
         cfg = self.source.config
         since = (date.today() - timedelta(days=int(cfg.get("lookback_days", 60)))).strftime("%Y%m%d")
-        out = []
+        limit = min(int(cfg.get("limit", 100)), 250)  # API maximum per page is 250
+        out, seen = [], set()
         for q in cfg.get("queries", ["place-of-performance=BGD AND publication-date>={since}"]):
-            body = {"query": q.format(since=since), "fields": self.FIELDS, "limit": int(cfg.get("limit", 100))}
-            resp = await self.post(self.API, json=body)
-            for n in resp.json().get("notices", []):
+            notices = []
+            for page in range(1, int(cfg.get("max_pages", 10)) + 1):
+                body = {"query": q.format(since=since), "fields": self.FIELDS, "limit": limit, "page": page}
+                data = (await self.post(self.API, json=body)).json()
+                batch = data.get("notices", [])
+                notices += batch
+                if len(batch) < limit or page * limit >= int(data.get("totalNoticeCount") or 0):
+                    break
+            for n in notices:
                 pub = n.get("publication-number")
-                if not pub:
+                if not pub or pub in seen:
                     continue
+                seen.add(pub)
                 title = clean_text(_lang(n.get("notice-title"))) or f"TED notice {pub}"
                 places = n.get("place-of-performance") or []
                 out.append(RawNotice(
@@ -113,10 +125,17 @@ class GrantsGovConnector(BaseConnector):
     async def fetch_list(self) -> list[RawNotice]:
         cfg = self.source.config
         out = {}
+        rows = int(cfg.get("rows", 50))
         for kw in cfg.get("keywords", ["Bangladesh"]):
-            body = {"keyword": kw, "oppStatuses": "forecasted|posted", "rows": int(cfg.get("rows", 50))}
-            resp = await self.post(self.API, json=body)
-            for h in ((resp.json().get("data") or {}).get("oppHits") or []):
+            hits = []
+            for page in range(int(cfg.get("max_pages", 10))):
+                body = {"keyword": kw, "oppStatuses": "forecasted|posted", "rows": rows, "startRecordNum": page * rows}
+                data = (await self.post(self.API, json=body)).json().get("data") or {}
+                batch = data.get("oppHits") or []
+                hits += batch
+                if len(batch) < rows or (page + 1) * rows >= int(data.get("hitCount") or 0):
+                    break
+            for h in hits:
                 oid = str(h.get("id"))
                 if oid in out:
                     continue

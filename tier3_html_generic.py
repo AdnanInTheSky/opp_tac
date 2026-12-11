@@ -6,6 +6,10 @@ Two deterministic modes (set `config.mode` in config/sources.yaml):
                  running scripts/verify_connectors.py against the live page.
 * link_harvest - (default for unverified sources) collects same-site anchors whose text
                  looks like a procurement notice and reads a deadline from the row text.
+
+Both modes follow the listing's 'Next' page links (rel=next, "Next", "›", "»", class *next*)
+up to `config.max_pages` (default 3; set 1 to turn off). `max_items` caps each page (60),
+`max_total` caps the whole source (300). A `config.login` block signs in first (see auth.py).
 """
 from __future__ import annotations
 
@@ -262,6 +266,32 @@ def guess_listing_urls(base_url: str) -> list[str]:
     return [u for u in dict.fromkeys(out) if u.rstrip("/") != base_url.rstrip("/")]
 
 
+NEXT_TEXT_RE = re.compile(r"^(next|next page|next ›|next »|›|»|>|>>|older( posts| entries)?)$", re.I)
+
+
+def find_next_page(html: str, base_url: str) -> Optional[str]:
+    """URL of the listing's next page: rel=next, a 'Next'/'›'/'»' link, or a link whose class says next."""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "html.parser")
+    here = base_url.split("#")[0].rstrip("/")
+    cands = soup.select('link[rel~="next"][href], a[rel~="next"][href]')
+    for a in soup.find_all("a", href=True):
+        text = " ".join(a.get_text(" ").split())
+        label = (a.get("aria-label") or a.get("title") or "").lower()
+        classes = " ".join(a.get("class") or []) + " " + " ".join((a.parent.get("class") or []) if a.parent else [])
+        if NEXT_TEXT_RE.match(text) or "next" in label or re.search(r"(^|[\s_-])next([\s_-]|$)", classes, re.I):
+            cands.append(a)
+    for a in cands:
+        href = a["href"].strip()
+        if not _usable_href(href):
+            continue
+        url = urljoin(base_url, href).split("#")[0]
+        if url.rstrip("/") != here and _same_site(url, base_url):
+            return url
+    return None
+
+
 def looks_like_feed(content_type: str, body: bytes) -> bool:
     ct = (content_type or "").lower()
     if "rss" in ct or "atom" in ct or ("xml" in ct and "html" not in ct):
@@ -290,15 +320,51 @@ class HTMLGenericConnector(BaseConnector):
     def __init__(self, source, session=None):
         super().__init__(source, session=session)
         self.empty_hint: Optional[str] = None  # shown in the Source watchlist when nothing was found
+        self.auth_cookies = ""  # set by login() when config.login is present
+
+    async def get(self, url, **kw):
+        """Every request carries the login cookies, if this source logs in."""
+        if self.auth_cookies:
+            kw["headers"] = {**(kw.get("headers") or {}), "Cookie": self.auth_cookies}
+        return await super().get(url, **kw)
+
+    async def login(self) -> None:
+        from connectors.auth import form_login, login_config
+
+        cfg = login_config(self.source)
+        if cfg and not self.auth_cookies:
+            self.auth_cookies = await form_login(self, cfg)
+
+    async def parse_pages(self, resp, url: str) -> list[RawNotice]:
+        """Parse a listing page, then follow its 'Next' links (config.max_pages, default 3)."""
+        found: list[RawNotice] = []
+        visited = {url.rstrip("/")}
+        for _ in range(max(1, int((self.source.config or {}).get("max_pages", 3)))):
+            if looks_like_feed(resp.headers.get("content-type") or "", resp.content or b""):
+                return found + self.parse_feed(resp.content)
+            base = str(getattr(resp, "url", "") or url)
+            items = self.parse(resp.text, base)
+            found += items
+            nxt = find_next_page(resp.text, base)
+            if not items or not nxt or nxt.rstrip("/") in visited:
+                break
+            visited.add(nxt.rstrip("/"))
+            try:
+                resp = await self.get(nxt)
+            except Exception as exc:  # a broken next page keeps what we have
+                self.empty_hint = f"Could not open next page {nxt}: {exc}"[:300]
+                break
+        return found
 
     async def fetch_list(self) -> list[RawNotice]:
         cfg = self.source.config or {}
+        await self.login()
         resp = await self.get(self.source.url)
         if looks_like_feed(resp.headers.get("content-type") or "", resp.content or b""):
             return self.parse_feed(resp.content)
         base = str(getattr(resp, "url", "") or self.source.url)
         html = resp.text
-        out = self.parse(html, base)
+        out = await self.parse_pages(resp, base)
         if cfg.get("mode") != "selectors" and cfg.get("follow_links", True) and len(out) < 5:
             seen = {n.source_url for n in out}
             follow = find_listing_links(html, base, int(cfg.get("max_follow", 3)))
@@ -315,10 +381,7 @@ class HTMLGenericConnector(BaseConnector):
                     if url not in guessed:
                         self.empty_hint = f"Could not open {url}: {exc}"[:300]
                     continue
-                if looks_like_feed(sub.headers.get("content-type") or "", sub.content or b""):
-                    found = self.parse_feed(sub.content)
-                else:
-                    found = self.parse(sub.text, str(getattr(sub, "url", "") or url))
+                found = await self.parse_pages(sub, str(getattr(sub, "url", "") or url))
                 for n in found:
                     if n.source_url not in seen or n.ref_id is None:
                         seen.add(n.source_url)
@@ -330,7 +393,9 @@ class HTMLGenericConnector(BaseConnector):
             elif not self.empty_hint:
                 self.empty_hint = ("No tender-like notices found on this page or its Tenders / Procurement pages. "
                                    "Check that the link opens the list of tenders.")
-        return out[: int(cfg.get("max_items", 60)) * 2]
+        uniq = {(n.source_url, n.tender_name.lower()): n for n in reversed(out)}  # first copy wins
+        out = [n for n in out if uniq.get((n.source_url, n.tender_name.lower())) is n]
+        return out[: int(cfg.get("max_total", 300))]
 
     def parse_feed(self, content: bytes) -> list[RawNotice]:
         import feedparser
